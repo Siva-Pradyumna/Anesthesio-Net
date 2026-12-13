@@ -300,7 +300,7 @@ def fetch_and_cache_vitaldb_case(
         norepi_rate = np.clip((nepi_ml_h * 40.0) / (60.0 * weight_kg), 0.0, 0.5)
 
         timestamps = np.arange(0, n_rows, dtype=np.float64)
-        events = [None] * n_rows
+        events: list[str | None] = [None] * n_rows
         loc_marked = False
         cautery_active = False
         for i in range(n_rows):

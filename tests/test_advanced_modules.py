@@ -15,6 +15,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from anesthesionet.physiology import PatientProfile
+from anesthesionet.physiology.simulator import PatientVitals
 from anesthesionet.signal import ActionDelayEKF
 from anesthesionet.replay import fetch_and_cache_vitaldb_case, CounterfactualTransferEstimator
 from anesthesionet.controllers import ContinuousMIMOActor
@@ -56,10 +57,20 @@ def test_vitaldb_cache_and_drope():
 def test_trained_mimo_actor_and_online_conformal():
     actor = ContinuousMIMOActor()
     assert actor.is_trained
-    v = type("V", (), {
-        "bis": 50.0, "map_mmhg": 78.0, "hr_bpm": 70.0,
-        "ce_propofol_ug_ml": 2.2, "ce_remi_ng_ml": 1.3, "time_seconds": 60.0,
-    })()
+    v = PatientVitals(
+        time_seconds=60.0,
+        bis=50.0,
+        map_mmhg=78.0,
+        hr_bpm=70.0,
+        ppv_percent=9.0,
+        cp_propofol_ug_ml=2.3,
+        ce_propofol_ug_ml=2.2,
+        cp_remi_ng_ml=1.4,
+        ce_remi_ng_ml=1.3,
+        propofol_rate_mg_kg_h=3.5,
+        remifentanil_rate_ug_kg_min=0.12,
+        norepinephrine_rate_ug_kg_min=0.0,
+    )
     act = actor.act(v, surgical_stimulus=0.3)
     assert act.shape == (3,)
     assert 0.0 <= act[0] <= 10.0

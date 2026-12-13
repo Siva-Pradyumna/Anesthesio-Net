@@ -6,8 +6,8 @@ Maintains zero external DL runtime overhead (< 0.15 ms per inference).
 """
 
 from pathlib import Path
+from typing import Any
 import numpy as np
-from anesthesionet.physiology.simulator import PatientVitals
 
 
 DEFAULT_ACTOR_PATH = Path(__file__).resolve().parent.parent / "models" / "mimo_actor.npz"
@@ -72,7 +72,7 @@ class ContinuousMIMOActor:
         sig = 1.0 / (1.0 + np.exp(-np.clip(logits, -10.0, 10.0)))
         return (sig * self.ACT_MAX).astype(np.float32)
 
-    def act(self, vitals: PatientVitals, surgical_stimulus: float = 0.0) -> np.ndarray:
+    def act(self, vitals: Any, surgical_stimulus: float = 0.0) -> np.ndarray:
         """Inference entrypoint compatible with FullLifecycleController."""
         obs = np.array([
             float(vitals.bis),

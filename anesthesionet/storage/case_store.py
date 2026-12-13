@@ -150,7 +150,7 @@ class CaseAuditStore:
                         archived_at,
                     ),
                 )
-                case_id = int(cur.lastrowid)
+                case_id = int(cur.lastrowid or 0)
                 for ev in event_log:
                     conn.execute(
                         """

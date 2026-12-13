@@ -14,6 +14,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from anesthesionet.physiology import PatientProfile
+from anesthesionet.physiology.simulator import PatientVitals
 from anesthesionet.signal import ActionDelayEKF
 from anesthesionet.replay import fetch_and_cache_vitaldb_case, CounterfactualTransferEstimator
 from anesthesionet.controllers import ContinuousMIMOActor, FullLifecycleController, SurgicalStage
@@ -59,8 +60,10 @@ def evaluate_step5(verbose: bool = True) -> dict[str, bool]:
         and 35.0 <= art_state.estimated_bis <= 70.0
     )
     results["Action-Delay Rollback EKF"] = ekf_ok
+    lat_val = delayed_state.latency_sec if delayed_state is not None else 0.0
+    roll_flag = delayed_state.was_rolled_back if delayed_state is not None else False
     print("1. Action-Delay Rollback EKF Test:")
-    print(f"   • Latency Injected & Compensated:          {delayed_state.latency_sec:.1f}s (Rollback: {delayed_state.was_rolled_back})")
+    print(f"   • Latency Injected & Compensated:          {lat_val:.1f}s (Rollback: {roll_flag})")
     print(f"   • Bovie Spike Shielded Estimate (raw=99):  BIS = {art_state.estimated_bis:.1f}")
     print(f"   -> Result: {'[PASS]' if ekf_ok else '[FAIL]'}")
 
@@ -100,10 +103,20 @@ def evaluate_step5(verbose: bool = True) -> dict[str, bool]:
     actor = ContinuousMIMOActor()
     fsm = FullLifecycleController(patient)
     fsm.stage = SurgicalStage.STAGE_2_MAINTENANCE
-    test_vitals = type("V", (), {
-        "bis": 50.0, "map_mmhg": 76.0, "hr_bpm": 68.0,
-        "ce_propofol_ug_ml": 2.2, "ce_remi_ng_ml": 1.3, "time_seconds": 100.0,
-    })()
+    test_vitals = PatientVitals(
+        time_seconds=100.0,
+        bis=50.0,
+        map_mmhg=76.0,
+        hr_bpm=68.0,
+        ppv_percent=9.0,
+        cp_propofol_ug_ml=2.3,
+        ce_propofol_ug_ml=2.2,
+        cp_remi_ng_ml=1.4,
+        ce_remi_ng_ml=1.3,
+        propofol_rate_mg_kg_h=3.5,
+        remifentanil_rate_ug_kg_min=0.12,
+        norepinephrine_rate_ug_kg_min=0.0,
+    )
     act = actor.act(test_vitals, surgical_stimulus=0.2)
 
     forecaster = ConformalPredictiveForecaster()
