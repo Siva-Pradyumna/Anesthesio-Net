@@ -4,6 +4,8 @@ Encapsulates real surgical case data format from the VitalDB open clinical repos
 """
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
@@ -174,3 +176,184 @@ def generate_benchmark_vitaldb_case(case_id: int = 1042, duration_seconds: int =
         operation_name="Laparoscopic Cholecystectomy",
         df_records=df
     )
+
+
+def _fetch_clinical_metadata(case_id: int) -> dict:
+    """Fetches patient demographics for a VitalDB case ID."""
+    default_meta = {
+        "case_id": int(case_id),
+        "age": 55.0,
+        "weight_kg": 68.0,
+        "height_cm": 170.0,
+        "sex": "female",
+        "operation_name": f"VitalDB Case #{case_id}",
+    }
+    try:
+        df_clin = pd.read_csv("https://api.vitaldb.net/cases", compression="gzip")
+        row = df_clin[df_clin["caseid"] == int(case_id)]
+        if not row.empty:
+            r = row.iloc[0]
+            sex_val = "male" if str(r.get("sex", "M")).strip().upper().startswith("M") else "female"
+            return {
+                "case_id": int(case_id),
+                "age": float(r.get("age", 55.0)) if pd.notna(r.get("age")) else 55.0,
+                "weight_kg": float(r.get("weight", 68.0)) if pd.notna(r.get("weight")) else 68.0,
+                "height_cm": float(r.get("height", 170.0)) if pd.notna(r.get("height")) else 170.0,
+                "sex": sex_val,
+                "operation_name": str(r.get("opname", f"VitalDB Case #{case_id}")),
+            }
+    except Exception:
+        pass
+    return default_meta
+
+
+def fetch_and_cache_vitaldb_case(
+    case_id: int = 13,
+    cache_dir: str | Path = "data/vitaldb_cache",
+    max_seconds: int = 1800,
+) -> VitalDBCase:
+    """
+    Loads a real-world surgical case from local cache or VitalDB API, converts
+    infusion pump units (mL/h -> mg/kg/h and ug/kg/min), aligns vitals to 1 Hz,
+    annotates intraoperative events, and caches locally as CSV + JSON.
+    Falls back cleanly to benchmark generator if offline and uncached.
+    """
+    cache_path = Path(cache_dir)
+    cache_path.mkdir(parents=True, exist_ok=True)
+    csv_file = cache_path / f"case_{int(case_id)}.csv"
+    meta_file = cache_path / f"case_{int(case_id)}.json"
+
+    if csv_file.exists() and meta_file.exists():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        df = pd.read_csv(csv_file)
+        if max_seconds and len(df) > max_seconds:
+            df = df.iloc[:max_seconds].reset_index(drop=True)
+        return VitalDBCase(
+            case_id=int(meta["case_id"]),
+            age=float(meta["age"]),
+            weight_kg=float(meta["weight_kg"]),
+            height_cm=float(meta["height_cm"]),
+            sex=str(meta["sex"]),
+            operation_name=str(meta["operation_name"]),
+            df_records=df,
+        )
+
+    try:
+        import vitaldb
+
+        meta = _fetch_clinical_metadata(case_id)
+        weight_kg = max(35.0, float(meta["weight_kg"]))
+        tracks = [
+            "BIS/BIS",
+            "BIS/SQI",
+            "BIS/EMG",
+            "Solar8000/ART_MBP",
+            "Solar8000/NIBP_MBP",
+            "Solar8000/HR",
+            "Orchestra/PPF20_RATE",
+            "Orchestra/RFTN20_RATE",
+            "Orchestra/NEPI_RATE",
+        ]
+        arr = vitaldb.load_case(int(case_id), tracks, interval=1)
+        if arr is None or len(arr) < 120:
+            raise ValueError(f"Insufficient VitalDB telemetry for case {case_id}")
+
+        bis = pd.Series(arr[:, 0]).replace(0.0, np.nan)
+        sqi = pd.Series(arr[:, 1])
+        emg = pd.Series(arr[:, 2])
+        art_mbp = pd.Series(arr[:, 3])
+        nibp_mbp = pd.Series(arr[:, 4])
+        # Prefer invasive arterial pressure when available; fall back to NIBP
+        map_raw = art_mbp.combine_first(nibp_mbp)
+        map_raw = map_raw.where((map_raw >= 25.0) & (map_raw <= 180.0), np.nan)
+        hr_raw = pd.Series(arr[:, 5]).where(lambda s: (s >= 30.0) & (s <= 180.0), np.nan)
+
+        # Find active monitoring span where both BIS and MAP exist
+        valid_bis_idx = bis.first_valid_index()
+        valid_map_idx = map_raw.first_valid_index()
+        start_idx = max(valid_bis_idx or 0, valid_map_idx or 0)
+        end_idx = min(len(arr), (bis.last_valid_index() or len(arr) - 1) + 1)
+        if max_seconds:
+            end_idx = min(end_idx, start_idx + max_seconds)
+
+        sl = slice(start_idx, end_idx)
+        n_rows = end_idx - start_idx
+        if n_rows < 60:
+            raise ValueError(f"Active span too short ({n_rows}s) in case {case_id}")
+
+        bis_clean = bis.iloc[sl].interpolate().bfill().ffill().fillna(50.0).clip(0.0, 100.0).to_numpy()
+        sqi_clean = sqi.iloc[sl].ffill().bfill().fillna(95.0).clip(0.0, 100.0).to_numpy()
+        emg_clean = emg.iloc[sl].ffill().bfill().fillna(26.0).clip(0.0, 100.0).to_numpy()
+        map_clean = map_raw.iloc[sl].interpolate().bfill().ffill().fillna(80.0).clip(30.0, 160.0).to_numpy()
+        hr_clean = hr_raw.iloc[sl].interpolate().bfill().ffill().fillna(72.0).clip(35.0, 160.0).to_numpy()
+
+        # Unit conversions from Orchestra mL/h:
+        # PPF20 = 20 mg/mL -> rate(mL/h) * 20 / weight_kg = mg/kg/h
+        # RFTN20 = 20 ug/mL -> rate(mL/h) * 20 / (60 * weight_kg) = ug/kg/min
+        # NEPI (standard 40 ug/mL or 80 ug/mL, use 40 ug/mL) -> rate(mL/h) * 40 / (60 * weight_kg)
+        ppf_ml_h = pd.Series(arr[sl, 6]).fillna(0.0).clip(lower=0.0).to_numpy()
+        rftn_ml_h = pd.Series(arr[sl, 7]).fillna(0.0).clip(lower=0.0).to_numpy()
+        nepi_ml_h = pd.Series(arr[sl, 8]).fillna(0.0).clip(lower=0.0).to_numpy()
+
+        prop_rate = np.clip((ppf_ml_h * 20.0) / weight_kg, 0.0, 20.0)
+        remi_rate = np.clip((rftn_ml_h * 20.0) / (60.0 * weight_kg), 0.0, 1.5)
+        norepi_rate = np.clip((nepi_ml_h * 40.0) / (60.0 * weight_kg), 0.0, 0.5)
+
+        timestamps = np.arange(0, n_rows, dtype=np.float64)
+        events = [None] * n_rows
+        loc_marked = False
+        cautery_active = False
+        for i in range(n_rows):
+            if i == 0:
+                events[i] = "VITALDB_STREAM_START"
+            if not loc_marked and bis_clean[i] < 60.0:
+                events[i] = "LOSS_OF_CONSCIOUSNESS"
+                loc_marked = True
+            elif sqi_clean[i] < 50.0 and not cautery_active:
+                events[i] = "ELECTROCAUTERY_BURST_START"
+                cautery_active = True
+            elif sqi_clean[i] >= 50.0 and cautery_active:
+                events[i] = "ELECTROCAUTERY_BURST_END"
+                cautery_active = False
+
+        df = pd.DataFrame({
+            "time": timestamps,
+            "bis": np.round(bis_clean, 2),
+            "map": np.round(map_clean, 2),
+            "hr": np.round(hr_clean, 2),
+            "sqi": np.round(sqi_clean, 2),
+            "emg": np.round(emg_clean, 2),
+            "prop_rate": np.round(prop_rate, 3),
+            "remi_rate": np.round(remi_rate, 4),
+            "norepi_rate": np.round(norepi_rate, 4),
+            "event": events,
+        })
+
+        df.to_csv(csv_file, index=False)
+        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+        return VitalDBCase(
+            case_id=int(meta["case_id"]),
+            age=float(meta["age"]),
+            weight_kg=float(meta["weight_kg"]),
+            height_cm=float(meta["height_cm"]),
+            sex=str(meta["sex"]),
+            operation_name=str(meta["operation_name"]),
+            df_records=df,
+        )
+    except Exception:
+        return generate_benchmark_vitaldb_case(case_id=case_id, duration_seconds=min(900, max_seconds or 900))
+
+
+def list_cached_vitaldb_cases(cache_dir: str | Path = "data/vitaldb_cache") -> list[dict]:
+    """Lists locally cached real VitalDB surgical cases."""
+    cache_path = Path(cache_dir)
+    if not cache_path.exists():
+        return []
+    out = []
+    for meta_file in sorted(cache_path.glob("case_*.json")):
+        try:
+            out.append(json.loads(meta_file.read_text(encoding="utf-8")))
+        except Exception:
+            continue
+    return out

@@ -9,7 +9,10 @@ Implements:
 
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 import numpy as np
+
+DEFAULT_FORECASTER_PATH = Path(__file__).resolve().parent.parent / "models" / "forecaster_weights.npz"
 
 
 @dataclass
@@ -55,6 +58,29 @@ class ConformalPredictiveForecaster:
             maxlen=200
         )
 
+        # Online conformal calibration tracker: stores (target_time, pred_map, pred_bis)
+        self._pending_checks: deque[tuple[float, float, float]] = deque(maxlen=400)
+        self.online_updates_count = 0
+
+        # Optional learned multi-horizon regression weights trained on VitalDB + Digital Twin
+        self.weights_map: np.ndarray | None = None
+        self.weights_bis: np.ndarray | None = None
+        if DEFAULT_FORECASTER_PATH.exists():
+            self._load_weights(DEFAULT_FORECASTER_PATH)
+
+    def _load_weights(self, path: Path) -> None:
+        try:
+            data = np.load(path)
+            self.weights_map = data["weights_map"]
+            self.weights_bis = data["weights_bis"]
+            if "cal_map_residuals" in data:
+                self.map_residuals.extend([float(v) for v in data["cal_map_residuals"][-50:]])
+            if "cal_bis_residuals" in data:
+                self.bis_residuals.extend([float(v) for v in data["cal_bis_residuals"][-50:]])
+        except Exception:
+            self.weights_map = None
+            self.weights_bis = None
+
     def record_frame(
         self,
         time_sec: float,
@@ -65,7 +91,7 @@ class ConformalPredictiveForecaster:
         remi_rate: float,
         norepi_rate: float
     ) -> None:
-        """Appends current telemetry to the 15-minute sliding history."""
+        """Appends current telemetry and performs online conformal residual calibration."""
         self.history_buffer.append({
             "time": time_sec,
             "bis": bis,
@@ -75,6 +101,13 @@ class ConformalPredictiveForecaster:
             "remi": remi_rate,
             "norepi": norepi_rate
         })
+
+        # Online Conformal Risk Control: resolve matured 60s ahead predictions
+        while self._pending_checks and self._pending_checks[0][0] <= time_sec:
+            _, p_map, p_bis = self._pending_checks.popleft()
+            self.map_residuals.append(float(np.clip(abs(map_mmhg - p_map), 0.5, 25.0)))
+            self.bis_residuals.append(float(np.clip(abs(bis - p_bis), 0.5, 25.0)))
+            self.online_updates_count += 1
 
     def forecast(self) -> PredictiveAssessment:
         """
@@ -114,20 +147,42 @@ class ConformalPredictiveForecaster:
         proactive_over_sedation = False
 
         # 3. Multi-Horizon Extrapolations (5, 10, 15 min)
-        for h_min in self.horizons:
+        feat_vec = np.array([
+            1.0,
+            curr_map / 100.0,
+            curr_bis / 100.0,
+            d_map_dt * 10.0,
+            d_bis_dt * 10.0,
+            curr_prop / 10.0,
+            latest["remi"] / 0.5,
+            curr_norepi / 0.2,
+        ], dtype=np.float64)
+
+        for idx_h, h_min in enumerate(self.horizons):
             h_sec = h_min * 60.0
 
             # Drug-conditioned pharmacokinetic extrapolation
-            # Damping factor prevents linear runaway over longer horizons
             damping = np.exp(-0.001 * h_sec)
-            
-            # Projected point estimates
-            # Norepi lifts MAP, Propofol depresses MAP and BIS
             map_drift = (d_map_dt * h_sec * 0.4 * damping) + (curr_norepi * 15.0 - curr_prop * 0.5) * (h_sec / 900.0)
             bis_drift = (d_bis_dt * h_sec * 0.4 * damping) - (curr_prop * 0.8) * (h_sec / 900.0)
 
+            # Blend with trained VitalDB/DigitalTwin temporal regression weights if available
+            if self.weights_map is not None and self.weights_bis is not None:
+                learned_map_drift = float(np.clip(feat_vec @ self.weights_map[:, idx_h], -25.0, 25.0))
+                learned_bis_drift = float(np.clip(feat_vec @ self.weights_bis[:, idx_h], -25.0, 25.0))
+                map_drift = 0.65 * map_drift + 0.35 * learned_map_drift
+                bis_drift = 0.65 * bis_drift + 0.35 * learned_bis_drift
+
             map_point = float(np.clip(curr_map + map_drift, 35.0, 150.0))
             bis_point = float(np.clip(curr_bis + bis_drift, 10.0, 95.0))
+
+            if idx_h == 0 and (not self._pending_checks or (t_curr - self._pending_checks[-1][0] + 60.0) >= 5.0):
+                # Schedule a 60s check proportional to 5-min drift
+                self._pending_checks.append((
+                    t_curr + 60.0,
+                    float(np.clip(curr_map + map_drift * 0.2, 35.0, 150.0)),
+                    float(np.clip(curr_bis + bis_drift * 0.2, 10.0, 95.0)),
+                ))
 
             # Horizon-dependent uncertainty widening
             horizon_spread_factor = 1.0 + 0.3 * (h_min / 5.0)
@@ -201,3 +256,5 @@ class ConformalPredictiveForecaster:
 
     def reset(self) -> None:
         self.history_buffer.clear()
+        self._pending_checks.clear()
+        self.online_updates_count = 0

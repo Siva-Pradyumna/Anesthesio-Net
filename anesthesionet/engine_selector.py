@@ -11,7 +11,7 @@ import numpy as np
 from anesthesionet.physiology.patient import PatientProfile
 from anesthesionet.physiology.simulator import PatientSimulator
 from anesthesionet.signal.artifact_filter import SignalArtifactFilter, FilteredTelemetry
-from anesthesionet.replay.vital_case import generate_benchmark_vitaldb_case
+from anesthesionet.replay.vital_case import generate_benchmark_vitaldb_case, fetch_and_cache_vitaldb_case
 from anesthesionet.replay.replay_engine import VitalDBReplayEngine
 from anesthesionet.replay.counterfactual import CounterfactualTransferEstimator, CounterfactualProjection
 
@@ -50,6 +50,30 @@ class DualEngineCoordinator:
             mode = ExecutionMode(mode)
         self.mode = mode
         self.signal_filter.reset()
+
+    def load_vitaldb_case(self, case_id: int | None = None) -> dict[str, Any]:
+        """Loads a real cached/API VitalDB case (or benchmark if case_id is None) into Mode B."""
+        if case_id is None:
+            self.replay_case = generate_benchmark_vitaldb_case()
+        else:
+            self.replay_case = fetch_and_cache_vitaldb_case(case_id=int(case_id))
+        self.replay_engine = VitalDBReplayEngine(self.replay_case)
+        self.counterfactual_estimator = CounterfactualTransferEstimator(
+            PatientProfile(
+                age_years=self.replay_case.age,
+                weight_kg=self.replay_case.weight_kg,
+                height_cm=self.replay_case.height_cm,
+                sex=self.replay_case.sex if self.replay_case.sex in ("male", "female") else "female",
+            )
+        )
+        self.signal_filter.reset()
+        return {
+            "case_id": self.replay_case.case_id,
+            "operation_name": self.replay_case.operation_name,
+            "age": self.replay_case.age,
+            "weight_kg": self.replay_case.weight_kg,
+            "frames": len(self.replay_case),
+        }
 
     def step(
         self,

@@ -11,6 +11,7 @@ import numpy as np
 from anesthesionet.physiology.patient import PatientProfile
 from anesthesionet.physiology.simulator import PatientVitals
 from anesthesionet.controllers.induction import InductionController
+from anesthesionet.controllers.mimo_policy import ContinuousMIMOActor
 from anesthesionet.safety.hocbf_filter import HOCBFSafetyFilter
 
 
@@ -39,8 +40,10 @@ class FullLifecycleController:
         # Sub-controllers
         self.induction_controller = InductionController(patient)
         self.safety_filter = HOCBFSafetyFilter()
+        self.neural_actor = ContinuousMIMOActor()
+        self._last_stimulus = 0.0
         
-        # Maintenance policy (default: steady-state closed-loop titration)
+        # Maintenance policy: trained neural MIMO actor if weights exist, else proportional baseline
         self.maintenance_policy = maintenance_policy or self._default_maintenance_policy
 
         # Emergence tracking
@@ -106,11 +109,12 @@ class FullLifecycleController:
         # STAGE 2: MAINTENANCE
         # ----------------------------------------------------
         elif self.stage == SurgicalStage.STAGE_2_MAINTENANCE:
+            self._last_stimulus = surgical_stimulus
             raw_action = self.maintenance_policy(vitals)
             safe_action, was_safety_intervened, _ = self.safety_filter.filter_action(
                 raw_action, vitals, surgical_stimulus=surgical_stimulus
             )
-            info["badge"] = "[MAINTENANCE CLOSED-LOOP ACTIVE]"
+            info["badge"] = "[MAINTENANCE CLOSED-LOOP ACTIVE (NEURAL MIMO)]" if self.neural_actor.is_trained else "[MAINTENANCE CLOSED-LOOP ACTIVE]"
             return safe_action, was_safety_intervened, info
 
         # ----------------------------------------------------
@@ -147,9 +151,12 @@ class FullLifecycleController:
 
     def _default_maintenance_policy(self, vitals: PatientVitals) -> np.ndarray:
         """
-        Proportional closed-loop maintenance policy targeting BIS = 50 and MAP = 75
-        using synergistic Propofol-Remifentanil balance.
+        Uses trained ContinuousMIMOActor neural policy when available, blended with
+        proportional error feedback fallback.
         """
+        if self.neural_actor.is_trained:
+            return self.neural_actor.act(vitals, surgical_stimulus=self._last_stimulus)
+
         bis_error = vitals.bis - 50.0
         map_error = 75.0 - vitals.map_mmhg
 

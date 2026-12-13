@@ -27,3 +27,5 @@ Thumbs.db
 # Telemetry & Logs
 logs/
 *.log
+data/*.db
+data/logs/

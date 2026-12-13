@@ -14,7 +14,7 @@ import random
 from typing import Dict, Any, List
 from fastapi import FastAPI, WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 import numpy as np
 
 from anesthesionet.physiology.patient import PatientProfile
@@ -23,6 +23,9 @@ from anesthesionet.controllers.fsm import FullLifecycleController, SurgicalStage
 from anesthesionet.forecasting.conformal_tft import ConformalPredictiveForecaster
 from anesthesionet.safety.preload_gate import QualifiedPreloadGate
 from anesthesionet.safety.watchdog import BedsideWatchdogDaemon
+from anesthesionet.signal.delay_ekf import ActionDelayEKF
+from anesthesionet.storage.case_store import CaseAuditStore
+from anesthesionet.replay.vital_case import list_cached_vitaldb_cases
 
 
 # Comprehensive Clinical Metadata for Scheduled Surgeries
@@ -75,20 +78,25 @@ SURGERY_SCHEDULE = {
 class SurgicalSuiteInstance:
     """Encapsulates a full, independent operating room instance."""
 
-    def __init__(self, suite_id: str, patient: PatientProfile):
+    def __init__(self, suite_id: str, patient: PatientProfile, audit_store: CaseAuditStore | None = None):
         self.suite_id = suite_id
         self.patient = patient
         self.surgery_meta = SURGERY_SCHEDULE.get(suite_id, SURGERY_SCHEDULE["OR-1"])
+        self.audit_store = audit_store
         
         self.engine = DualEngineCoordinator(patient)
         self.controller = FullLifecycleController(patient)
         self.forecaster = ConformalPredictiveForecaster(coverage_confidence=0.95)
         self.preload_gate = QualifiedPreloadGate()
         self.watchdog = BedsideWatchdogDaemon(patient)
+        self.ekf = ActionDelayEKF(patient)
 
         # Autonomy: Level 2 (Advisory) or Level 4 (Autonomous Closed-Loop)
         self.autonomy_level = "LEVEL_4_CLOSED_LOOP"
+        self.sim_speed = 1
         self.current_time_sec = 0.0
+        self._step_counter = 0
+        self._case_archived = False
         self.latest_action = np.array([0.0, 0.0, 0.0], dtype=np.float32)
         self.surgical_stimulus = 0.0
         self.ppv_bias = 0.0
@@ -132,6 +140,7 @@ class SurgicalSuiteInstance:
         self.bis_history = deque(maxlen=70)
         self.map_history = deque(maxlen=70)
         self.raw_bis_history = deque(maxlen=70)
+        self.cf_bis_history = deque(maxlen=70)
 
         # Cached last payload for instant transmission
         self.last_payload: dict = {}
@@ -167,6 +176,7 @@ class SurgicalSuiteInstance:
 
     def step(self) -> dict:
         dt = 0.5  # 2 Hz continuous time increment
+        self._step_counter += 1
         self.current_time_sec += dt
         self.watchdog.receive_heartbeat(self.current_time_sec)
 
@@ -189,9 +199,61 @@ class SurgicalSuiteInstance:
         remi_ce = self.engine.simulator.pk_remi.Ce
 
         # =====================================================================
+        # MODE B: REAL-WORLD VITALDB REPLAY & COUNTERFACTUAL SHADOW MODE
+        # =====================================================================
+        if self.engine.mode == ExecutionMode.MODE_B_REPLAY:
+            filtered, cf_proj, meta = self.engine.step(
+                ai_action=self.latest_action,
+                surgical_stimulus=self.surgical_stimulus,
+                dt_seconds=1.0
+            )
+            raw_bis = filtered.raw_bis
+            filtered_bis = filtered.filtered_bis
+            raw_map = filtered.raw_map
+            filtered_map = filtered.filtered_map
+            raw_hr = filtered.raw_hr
+            filtered_hr = filtered.filtered_hr
+            ppv_est = 9.0 + max(0.0, 75.0 - filtered_map) * 0.1
+            sqi_pct = filtered.sqi_percent
+            emg_db = filtered.emg_db
+            is_sensor_hold = filtered.sensor_hold_active
+
+            # Compute AI policy counterfactual action against historical case state
+            prop_ce = self.engine.counterfactual_estimator.sim_ai.pk_prop.Ce
+            remi_ce = self.engine.counterfactual_estimator.sim_ai.pk_remi.Ce
+            self.controller.stage = SurgicalStage.STAGE_2_MAINTENANCE
+            vitals_obj = type("VitalsObj", (), {
+                "bis": filtered_bis,
+                "map_mmhg": filtered_map,
+                "hr_bpm": filtered_hr,
+                "ce_propofol_ug_ml": prop_ce,
+                "ce_remi_ng_ml": remi_ce,
+                "time_seconds": self.current_time_sec
+            })()
+            safe_action, was_intervened, _ = self.controller.step(
+                vitals=vitals_obj,
+                surgical_stimulus=0.0,
+                dt_seconds=1.0
+            )
+            self.latest_action = safe_action
+
+            if meta.get("event_marker"):
+                self.add_event_log("📼 VITALDB EVENT", f"Case #{self.engine.replay_case.case_id}: {meta['event_marker']}", "warning")
+            if meta.get("is_finished"):
+                self.engine.replay_engine.reset()
+                self.engine.counterfactual_estimator.reset()
+
+            dr_gain = cf_proj.dr_ope_score if cf_proj else 0.0
+            prog = meta.get("replay_progress", 0.0)
+            badge = f"[MODE B: VITALDB CASE #{self.engine.replay_case.case_id} ({prog:.0f}%) | DR-OPE GAIN: {dr_gain:+.1f}]"
+            readiness_text = f"Streaming {self.engine.replay_case.operation_name} (Case #{self.engine.replay_case.case_id}). Counterfactual AI shadow tracking active."
+            is_patient_asleep = filtered_bis < 65.0
+            is_safe_for_surgery = False
+
+        # =====================================================================
         # 1. STANDBY: Awake patient in pre-op holding
         # =====================================================================
-        if self.clinical_phase == "STANDBY":
+        elif self.clinical_phase == "STANDBY":
             self.latest_action = np.array([0.0, 0.0, 0.0], dtype=np.float32)
             self.engine.simulator.pk_prop.reset()
             self.engine.simulator.pk_remi.reset()
@@ -522,6 +584,16 @@ class SurgicalSuiteInstance:
                 is_patient_asleep = True
                 is_safe_for_surgery = False
 
+        # Action-Delay EKF state estimation & Conformal Risk Forecasting
+        self.ekf.record_action(self.current_time_sec, safe_action)
+        ekf_state = self.ekf.ingest_observation(
+            obs_time_sec=max(0.0, self.current_time_sec - 0.5),
+            current_time_sec=self.current_time_sec,
+            observed_bis=filtered_bis,
+            observed_map=filtered_map,
+            is_artifact=is_sensor_hold,
+        )
+
         # Conformal prediction & Safety
         self.forecaster.record_frame(
             time_sec=self.current_time_sec,
@@ -576,12 +648,17 @@ class SurgicalSuiteInstance:
         self.bis_history.append(filtered_bis)
         self.map_history.append(filtered_map)
         self.raw_bis_history.append(raw_bis)
+        if cf_proj is not None:
+            self.cf_bis_history.append(cf_proj.counterfactual_bis)
+        else:
+            self.cf_bis_history.append(filtered_bis)
 
         # Compile full payload
         self.last_payload = {
             "suite_id": self.suite_id,
             "time_seconds": self.current_time_sec,
             "mode": self.engine.mode.value,
+            "sim_speed": self.sim_speed,
             "phase": self.clinical_phase,
             "stage": self.controller.stage.value,
             "badge": badge,
@@ -634,7 +711,8 @@ class SurgicalSuiteInstance:
             "recent_history": {
                 "bis": list(self.bis_history),
                 "map": list(self.map_history),
-                "raw_bis": list(self.raw_bis_history)
+                "raw_bis": list(self.raw_bis_history),
+                "cf_bis": list(self.cf_bis_history)
             },
             "predictions": {
                 "proactive_hypotension": prediction.proactive_hypotension_alert,
@@ -651,10 +729,18 @@ class SurgicalSuiteInstance:
                 "watchdog_alarm": watchdog_stat.alarm_status,
                 "is_watchdog_tripped": watchdog_stat.is_failsafe_tripped
             },
+            "ekf": {
+                "latency_sec": ekf_state.latency_sec,
+                "estimated_bis": ekf_state.estimated_bis,
+                "estimated_map": ekf_state.estimated_map,
+                "was_rolled_back": ekf_state.was_rolled_back,
+            },
             "counterfactual": {
                 "cf_bis": round(cf_proj.counterfactual_bis, 1) if cf_proj else None,
                 "cf_map": round(cf_proj.counterfactual_map, 1) if cf_proj else None,
-                "reward_gain": round(cf_proj.estimated_reward_gain, 2) if cf_proj else None
+                "reward_gain": round(cf_proj.estimated_reward_gain, 2) if cf_proj else None,
+                "dr_ope_score": cf_proj.dr_ope_score if cf_proj else None,
+                "case_id": self.engine.replay_case.case_id if self.engine.mode == ExecutionMode.MODE_B_REPLAY else None,
             },
             "xai": {
                 "map_risk_pct": xai_map_risk,
@@ -663,25 +749,55 @@ class SurgicalSuiteInstance:
                 "primary_driver": xai_driver
             }
         }
+
+        # Persist streaming telemetry (JSONL every 1s) & archive completed cases to SQLite
+        if self.audit_store is not None:
+            if self._step_counter % 2 == 0 and self.clinical_phase != "STANDBY":
+                try:
+                    self.audit_store.append_telemetry_jsonl(self.suite_id, self.last_payload)
+                except Exception:
+                    pass
+            if self.clinical_phase == "PACU_TRANSFER" and not self._case_archived:
+                self._case_archived = True
+                try:
+                    cid = self.audit_store.archive_case(
+                        suite_id=self.suite_id,
+                        surgery_meta=self.surgery_meta,
+                        patient_age=self.patient.age_years,
+                        patient_weight=self.patient.weight_kg,
+                        patient_sex=self.patient.sex,
+                        payload=self.last_payload,
+                        event_log=self.event_log,
+                        challenge_history=self.challenge_history,
+                    )
+                    self.add_event_log("💾 CASE ARCHIVED", f"Post-op summary & audit trail saved to SQLite (Case Record #{cid}).", "info")
+                    self.last_payload["event_log"] = self.event_log[-60:]
+                except Exception:
+                    pass
+
         return self.last_payload
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="AnesthesioNet-AI Clinical Co-Pilot Server", version="0.3.0")
+    app = FastAPI(title="AnesthesioNet-AI Clinical Co-Pilot Server", version="0.4.0")
+    audit_store = CaseAuditStore()
 
     # Initialize 3 Independent Operating Suites — ALL INITIALLY IN STANDBY
     suites: Dict[str, SurgicalSuiteInstance] = {
         "OR-1": SurgicalSuiteInstance(
             "OR-1",
-            PatientProfile(age_years=48, weight_kg=72, height_cm=176, sex="male")
+            PatientProfile(age_years=48, weight_kg=72, height_cm=176, sex="male"),
+            audit_store=audit_store,
         ),
         "OR-2": SurgicalSuiteInstance(
             "OR-2",
-            PatientProfile(age_years=62, weight_kg=65, height_cm=165, sex="female")
+            PatientProfile(age_years=62, weight_kg=65, height_cm=165, sex="female"),
+            audit_store=audit_store,
         ),
         "OR-3": SurgicalSuiteInstance(
             "OR-3",
-            PatientProfile(age_years=35, weight_kg=80, height_cm=182, sex="male")
+            PatientProfile(age_years=35, weight_kg=80, height_cm=182, sex="male"),
+            audit_store=audit_store,
         )
     }
 
@@ -692,7 +808,9 @@ def create_app() -> FastAPI:
             while True:
                 try:
                     for s_id, s_inst in suites.items():
-                        s_inst.step()
+                        steps_per_tick = max(1, min(5, int(s_inst.sim_speed)))
+                        for _ in range(steps_per_tick):
+                            s_inst.step()
                 except Exception:
                     pass
                 await asyncio.sleep(0.5)
@@ -711,6 +829,54 @@ def create_app() -> FastAPI:
     async def get_suite_telemetry(suite_id: str):
         suite = suites.get(suite_id, suites["OR-1"])
         return suite.last_payload
+
+    @app.get("/api/cases")
+    async def list_archived_and_vitaldb_cases():
+        return {
+            "archived_cases": audit_store.list_cases(limit=25),
+            "cached_vitaldb_cases": list_cached_vitaldb_cases(),
+        }
+
+    @app.get("/api/export/{suite_id}")
+    async def export_suite_case_report(suite_id: str):
+        suite = suites.get(suite_id, suites["OR-1"])
+        report = {
+            "report_generated_at": datetime.utcnow().isoformat() + "Z",
+            "suite_id": suite.suite_id,
+            "surgery_meta": suite.surgery_meta,
+            "clinical_phase": suite.clinical_phase,
+            "mode": suite.engine.mode.value,
+            "autonomy_level": suite.autonomy_level,
+            "timers": suite.last_payload.get("timers", {}),
+            "latest_vitals": suite.last_payload.get("vitals", {}),
+            "latest_infusion_rates": suite.last_payload.get("infusion_rates", {}),
+            "ekf_status": suite.last_payload.get("ekf", {}),
+            "counterfactual_summary": (
+                suite.engine.counterfactual_estimator.get_summary()
+                if suite.engine.mode == ExecutionMode.MODE_B_REPLAY
+                else None
+            ),
+            "challenge_history": suite.challenge_history,
+            "event_log": suite.event_log,
+        }
+        return JSONResponse(
+            content=report,
+            headers={"Content-Disposition": f'attachment; filename="{suite_id}_anesthesia_report.json"'},
+        )
+
+    @app.post("/api/replay/load")
+    async def load_vitaldb_replay_case(payload: dict):
+        suite_id = payload.get("suite_id", "OR-1")
+        case_id = payload.get("case_id", 13)
+        suite = suites.get(suite_id, suites["OR-1"])
+        info = suite.engine.load_vitaldb_case(case_id=case_id)
+        suite.engine.switch_mode(ExecutionMode.MODE_B_REPLAY)
+        suite.bis_history.clear()
+        suite.map_history.clear()
+        suite.raw_bis_history.clear()
+        suite.cf_bis_history.clear()
+        suite.add_event_log("📼 VITALDB LOADED", f"Loaded VitalDB Case #{info['case_id']} ({info['operation_name']}, {info['frames']}s) into Mode B Replay.", "info")
+        return {"status": "ok", "suite": suite_id, "case": info}
 
     @app.post("/api/action/{suite_id}")
     async def post_action(suite_id: str, payload: dict):
@@ -796,6 +962,8 @@ def create_app() -> FastAPI:
             suite.lightening_duration = 0.0
             suite.injected_artifact_duration = 0.0
             suite.preload_deficit_active = False
+            suite._case_archived = False
+            suite.ekf.reset()
             suite.event_log = [{"time": "00:00:00", "tag": "RESET", "text": "Suite reset to clean pre-op standby.", "type": "info"}]
 
         # -------------------------------------------------------------
@@ -889,9 +1057,26 @@ def create_app() -> FastAPI:
         elif action == "mode":
             new_mode = payload.get("mode")
             if new_mode == "MODE_B_REPLAY":
+                case_id = payload.get("case_id", 13)
+                info = suite.engine.load_vitaldb_case(case_id=case_id)
                 suite.engine.switch_mode(ExecutionMode.MODE_B_REPLAY)
+                suite.bis_history.clear()
+                suite.map_history.clear()
+                suite.raw_bis_history.clear()
+                suite.cf_bis_history.clear()
+                suite.add_event_log("📼 MODE B REPLAY", f"Switched to VitalDB Case #{info['case_id']} ({info['operation_name']}). Shadow CF & DR-OPE active.", "info")
             else:
                 suite.engine.switch_mode(ExecutionMode.MODE_A_SIMULATOR)
+                suite.bis_history.clear()
+                suite.map_history.clear()
+                suite.raw_bis_history.clear()
+                suite.cf_bis_history.clear()
+                suite.add_event_log("🖥️ MODE A SIM", "Switched to Mode A (Interactive Digital Twin Simulator).", "info")
+
+        elif action == "speed":
+            spd = int(payload.get("speed", 1))
+            suite.sim_speed = spd if spd in (1, 2, 5) else 1
+            suite.add_event_log("⏩ SIM SPEED", f"Simulation speed multiplier set to {suite.sim_speed}x.", "info")
 
         elif action == "autonomy":
             suite.autonomy_level = payload.get("level", "LEVEL_4_CLOSED_LOOP")
@@ -1708,19 +1893,38 @@ HTML_DASHBOARD_TEMPLATE = """
                     </div>
                 </div>
 
-                <!-- Mode & Autonomy Toggles -->
+                <!-- Mode, VitalDB Case, Autonomy, Speed & Export Controls -->
                 <div style="border-top: 1px solid var(--border); padding-top: 4px; margin-top: 4px; display: flex; flex-direction: column; gap: 3px;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 0.66rem; color: var(--text-muted);">Engine:</span>
-                        <button class="ctrl-btn" id="btn-toggle-mode" style="padding: 1px 6px; font-size: 0.64rem;" onclick="toggleEngineMode()">
-                            Mode A (Digital Twin Sim)
+                        <span style="font-size: 0.65rem; color: var(--text-muted);">Engine:</span>
+                        <div style="display: flex; gap: 3px; align-items: center;">
+                            <select id="vitaldb-case-select" onchange="loadSelectedVitalDBCase()" style="display: none; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 3px; font-size: 0.60rem; padding: 1px 3px;">
+                                <option value="13">Case #13</option>
+                                <option value="16">Case #16</option>
+                                <option value="9">Case #9</option>
+                                <option value="">Bench #1042</option>
+                            </select>
+                            <button class="ctrl-btn" id="btn-toggle-mode" style="padding: 1px 6px; font-size: 0.63rem;" onclick="toggleEngineMode()">
+                                Mode A (Digital Twin Sim)
+                            </button>
+                        </div>
+                    </div>
+                    <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <span style="font-size: 0.65rem; color: var(--text-muted);">Autonomy:</span>
+                        <button class="ctrl-btn" id="btn-toggle-autonomy" style="padding: 1px 6px; font-size: 0.63rem;" onclick="toggleAutonomy()">
+                            Level 4 (Closed-Loop)
                         </button>
                     </div>
                     <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 0.66rem; color: var(--text-muted);">Autonomy:</span>
-                        <button class="ctrl-btn" id="btn-toggle-autonomy" style="padding: 1px 6px; font-size: 0.64rem;" onclick="toggleAutonomy()">
-                            Level 4 (Closed-Loop)
-                        </button>
+                        <span style="font-size: 0.65rem; color: var(--text-muted);">Sim Speed / Report:</span>
+                        <div style="display: flex; gap: 3px;">
+                            <button class="ctrl-btn" id="btn-toggle-speed" style="padding: 1px 6px; font-size: 0.63rem;" onclick="cycleSimSpeed()">
+                                Speed: 1x
+                            </button>
+                            <button class="ctrl-btn" style="padding: 1px 6px; font-size: 0.63rem; border-color: #0284c7; color: #7dd3fc;" onclick="exportCaseReport()">
+                                Export JSON
+                            </button>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -1734,14 +1938,15 @@ HTML_DASHBOARD_TEMPLATE = """
         let bisHistory = [];
         let mapHistory = [];
         let rawBisHistory = [];
+        let cfBisHistory = [];
         let latestPredictions = null;
         let latestIsArtifact = false;
 
         // Dedicated per-suite persistent telemetry buffers to isolate operating rooms
         const suiteHistories = {
-            'OR-1': { bis: [], map: [], raw_bis: [] },
-            'OR-2': { bis: [], map: [], raw_bis: [] },
-            'OR-3': { bis: [], map: [], raw_bis: [] }
+            'OR-1': { bis: [], map: [], raw_bis: [], cf_bis: [] },
+            'OR-2': { bis: [], map: [], raw_bis: [], cf_bis: [] },
+            'OR-3': { bis: [], map: [], raw_bis: [], cf_bis: [] }
         };
 
         const canvas = document.getElementById('chart-canvas');
@@ -1858,12 +2063,37 @@ HTML_DASHBOARD_TEMPLATE = """
 
         let activeEngineMode = 'MODE_A_SIMULATOR';
         let activeAutonomyLevel = 'LEVEL_4_CLOSED_LOOP';
+        let activeSimSpeed = 1;
 
         function toggleEngineMode() {
             activeEngineMode = (activeEngineMode === 'MODE_A_SIMULATOR') ? 'MODE_B_REPLAY' : 'MODE_A_SIMULATOR';
             const btn = document.getElementById('btn-toggle-mode');
+            const sel = document.getElementById('vitaldb-case-select');
             if (btn) btn.innerText = (activeEngineMode === 'MODE_A_SIMULATOR') ? 'Mode A (Digital Twin Sim)' : 'Mode B (VitalDB Replay)';
-            sendAction('mode', { mode: activeEngineMode });
+            if (sel) sel.style.display = (activeEngineMode === 'MODE_B_REPLAY') ? 'inline-block' : 'none';
+            const cid = sel && sel.value ? parseInt(sel.value, 10) : 13;
+            sendAction('mode', { mode: activeEngineMode, case_id: cid });
+        }
+
+        async function loadSelectedVitalDBCase() {
+            const sel = document.getElementById('vitaldb-case-select');
+            const cid = sel && sel.value ? parseInt(sel.value, 10) : null;
+            await fetch('/api/replay/load', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ suite_id: currentSuite, case_id: cid })
+            });
+        }
+
+        function cycleSimSpeed() {
+            activeSimSpeed = (activeSimSpeed === 1) ? 2 : (activeSimSpeed === 2 ? 5 : 1);
+            const btn = document.getElementById('btn-toggle-speed');
+            if (btn) btn.innerText = `Speed: ${activeSimSpeed}x`;
+            sendAction('speed', { speed: activeSimSpeed });
+        }
+
+        function exportCaseReport() {
+            window.open(`/api/export/${currentSuite}`, '_blank');
         }
 
         function toggleAutonomy() {
@@ -1884,6 +2114,7 @@ HTML_DASHBOARD_TEMPLATE = """
             bisHistory = (suiteHistories[suite] && suiteHistories[suite].bis) ? suiteHistories[suite].bis : [];
             mapHistory = (suiteHistories[suite] && suiteHistories[suite].map) ? suiteHistories[suite].map : [];
             rawBisHistory = (suiteHistories[suite] && suiteHistories[suite].raw_bis) ? suiteHistories[suite].raw_bis : [];
+            cfBisHistory = (suiteHistories[suite] && suiteHistories[suite].cf_bis) ? suiteHistories[suite].cf_bis : [];
             drawChart();
             connectWS(suite);
         }
@@ -1926,19 +2157,22 @@ HTML_DASHBOARD_TEMPLATE = """
                 suiteHistories[sId] = {
                     bis: data.recent_history.bis || [],
                     map: data.recent_history.map || [],
-                    raw_bis: data.recent_history.raw_bis || []
+                    raw_bis: data.recent_history.raw_bis || [],
+                    cf_bis: data.recent_history.cf_bis || []
                 };
             } else {
                 if (!suiteHistories[sId]) {
-                    suiteHistories[sId] = { bis: [], map: [], raw_bis: [] };
+                    suiteHistories[sId] = { bis: [], map: [], raw_bis: [], cf_bis: [] };
                 }
                 suiteHistories[sId].bis.push(data.vitals.filtered_bis);
                 suiteHistories[sId].map.push(data.vitals.filtered_map);
                 suiteHistories[sId].raw_bis.push(data.vitals.raw_bis);
+                suiteHistories[sId].cf_bis.push((data.counterfactual && data.counterfactual.cf_bis !== null) ? data.counterfactual.cf_bis : data.vitals.filtered_bis);
                 if (suiteHistories[sId].bis.length > 70) { 
                     suiteHistories[sId].bis.shift(); 
                     suiteHistories[sId].map.shift(); 
-                    suiteHistories[sId].raw_bis.shift(); 
+                    suiteHistories[sId].raw_bis.shift();
+                    suiteHistories[sId].cf_bis.shift();
                 }
             }
 
@@ -2132,11 +2366,18 @@ HTML_DASHBOARD_TEMPLATE = """
                 document.getElementById('xai-val-pain').innerText = `${data.xai.nociception_pct.toFixed(0)}%`;
             }
 
-            // Mode & Autonomy labels
+            // Mode, Speed & Autonomy labels
             if (data.mode) {
                 activeEngineMode = data.mode;
                 const btnM = document.getElementById('btn-toggle-mode');
+                const sel = document.getElementById('vitaldb-case-select');
                 if (btnM) btnM.innerText = (activeEngineMode === 'MODE_A_SIMULATOR') ? 'Mode A (Digital Twin Sim)' : 'Mode B (VitalDB Replay)';
+                if (sel) sel.style.display = (activeEngineMode === 'MODE_B_REPLAY') ? 'inline-block' : 'none';
+            }
+            if (data.sim_speed) {
+                activeSimSpeed = data.sim_speed;
+                const btnS = document.getElementById('btn-toggle-speed');
+                if (btnS) btnS.innerText = `Speed: ${activeSimSpeed}x`;
             }
             if (data.autonomy_level) {
                 activeAutonomyLevel = data.autonomy_level;
@@ -2148,6 +2389,7 @@ HTML_DASHBOARD_TEMPLATE = """
             bisHistory = suiteHistories[currentSuite].bis;
             mapHistory = suiteHistories[currentSuite].map;
             rawBisHistory = suiteHistories[currentSuite].raw_bis;
+            cfBisHistory = suiteHistories[currentSuite].cf_bis || [];
 
             drawChart();
         }
@@ -2231,6 +2473,25 @@ HTML_DASHBOARD_TEMPLATE = """
                 }
                 ctx.stroke();
                 ctx.setLineDash([]);
+            }
+
+            // 3C. In Mode B Replay, overlay Counterfactual AI Shadow BIS trajectory (Purple Dashed)
+            if (activeEngineMode === 'MODE_B_REPLAY' && cfBisHistory.length > 1) {
+                ctx.strokeStyle = '#c084fc';
+                ctx.lineWidth = 1.8;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                for (let i = 0; i < cfBisHistory.length; i++) {
+                    const x = i * stepX;
+                    const y = h - (cfBisHistory[i] / 120) * h;
+                    if (i === 0) ctx.moveTo(x, y);
+                    else ctx.lineTo(x, y);
+                }
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.font = '9px sans-serif';
+                ctx.fillStyle = '#c084fc';
+                ctx.fillText('AI COUNTERFACTUAL BIS (DR-OPE)', 12, y60 + 26);
             }
 
             // 4. Draw Filtered BIS Trajectory (Cyan Glow)

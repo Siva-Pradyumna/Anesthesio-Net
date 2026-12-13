@@ -1,0 +1,8 @@
+{
+  "case_id": 9,
+  "age": 32.0,
+  "weight_kg": 50.9,
+  "height_cm": 157.9,
+  "sex": "female",
+  "operation_name": "Cholecystectomy"
+}
